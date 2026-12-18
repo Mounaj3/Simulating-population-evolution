@@ -1,0 +1,621 @@
+---
+title: "Part 2 – Mutations in the Wright-Fisher model"
+output: html_document
+date: "2026-12-10"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+set.seed(2026)
+```
+
+```{r packages, message = FALSE, warning = FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+```
+
+# Overview
+
+We extend the Wright-Fisher simulator with mutations and answer four questions:
+
+- **Q1.** How does diversity change with time? Does it reach an equilibrium value? What does μ refer to, in our model and in the lecture formulas?
+- **Q2.** At what rate do new mutations fix in the population?
+- **Q3.** From a sample of sequences, estimate θ in the two ways seen in the lecture (Watterson and Tajima).
+- **Q4.** Under which conditions does the model behave like the infinite alleles or the infinite sites model? What happens when it does not?
+
+**Model choices.** The population has N haploid individuals, each carrying a sequence of L sites. Each site is in state 0 or 1.
+
+**Meaning of the term "allele":** an allele corresponds to the state of a site.
+
+At each generation, every individual picks its parent at random in the previous generation, then each site of each newborn flips its state (0 ↔ 1) with probability μ. So μ is a mutation rate per site, per individual and per generation, and back mutations are possible.
+
+Allele frequency and diversity \(H\) are calculated site by site. Population diversity corresponds to the average across the \(L\) sites.
+
+
+# Parameters
+
+All parameters are set here, grouped by question.
+
+```{r parameters}
+# --- Model ---
+possible_states <- c(0, 1)    # 2 possible alleles per site
+L               <- 100        # number of sites
+Tmax            <- 10         # simulation length, in multiples of N generations
+nb_pop          <- 100        # number of simulated populations per condition
+status          <- 1          # tracked allele
+position        <- 2          # tracked site
+
+# --- Q1: several population sizes N, fixed mu ---
+N_values_Q1 <- c(10, 20, 50, 100)
+mu_Q1       <- 0.001
+
+# --- Q2: fixation rate ---
+N_values_Q2 <- c(10, 20, 50, 100)
+mu_Q2       <- 0.001         
+nb_gen_Q2   <- 10000         
+
+# --- Q3: estimation of theta ---
+n_sample <- 10                # number of sampled sequences
+
+# --- Q4: fixed N, several mu ---
+N_Q4         <- 50
+mu_values_Q4 <- c(0.0001, 0.001, 0.01, 0.1)   
+```
+
+
+# Functions
+
+## Model
+
+`generate_initial_generation` creates a population of N individuals (rows) and L sites (columns) with random states. `next_pop_with_mutation` produces one Wright-Fisher generation: each newborn picks a parent at random (probability 1/N), then each site mutates with probability μ.
+
+```{r model-functions}
+# Initial population: N individuals (rows) x L sites (columns), random states
+generate_initial_generation = function(N, L, possible_states) {
+  return(matrix(
+    sample(possible_states, size = N * L, replace = TRUE),
+    ncol = L,  # number of sites
+    nrow = N   # number of individuals = population size
+  ))
+}
+
+# One Wright-Fisher generation with mutation
+next_pop_with_mutation = function(pop, N, L, mu) {
+
+  # Each newborn picks its parent at random (probability 1/N)
+  parents = sample(1:N, size = N, replace = TRUE)
+
+  offspring = pop[parents, , drop = FALSE]
+  # Each site of each newborn mutates (0 <-> 1) with probability mu
+  mutation_sites = matrix(runif(N * L) < mu, nrow = N, ncol = L)
+
+  new_pop = ifelse(mutation_sites, 1 - offspring, offspring)
+
+  return(list(
+    new_population = new_pop,
+    parents = parents,
+    mutation_sites = mutation_sites
+  ))
+}
+```
+
+## Measures
+
+`compute_div` returns the mean diversity over sites, and `track_site_trajectory` returns the frequency of one allele at one site.
+
+```{r measures}
+# Mean diversity of the population: mean over sites of 2p(1-p)
+compute_div = function(population, N, L) {
+  total = 0  # sum of the diversity of each site
+  for (i in 1:L) {
+    n_i = sum(population[, i] == 1)
+    p_i = n_i / N                    # frequency of allele 1
+    H_i = 2 * p_i * (1 - p_i)        # = 1 - p_i^2 - (1 - p_i)^2
+    total = total + H_i
+  }
+  return(total / L)  # mean diversity of the population
+}
+
+# Frequency of allele `status` at site `position`
+track_site_trajectory = function(status = 0, position = 1, population, N) {
+  if (position > ncol(population)) { stop("Allele doesn't exist") }
+  return(sum(population[, position] == status) / N)
+}
+```
+
+## Estimators of θ
+
+From a sample of n sequences, θ can be estimated in two ways:
+
+- **Watterson:** θ_W = S_n / a_n, where S_n is the number of polymorphic sites and a_n = 1 + 1/2 + … + 1/(n − 1).
+- **Tajima:** θ_T = π, the mean number of differences between two sequences of the sample.
+
+```{r estimators}
+# Sample n sequences at random from the population
+sample_sequences = function(population, n) {
+  return(population[sample(1:nrow(population), size = n), , drop = FALSE])
+}
+
+# Watterson estimator: theta_W = S_n / a_n
+theta_watterson = function(sample_seq) {
+  n <- nrow(sample_seq)
+  L <- ncol(sample_seq)
+  S_n <- 0                                   # number of polymorphic sites
+  for (i in 1:L) {
+    if (length(unique(sample_seq[, i])) == 2) {
+      S_n <- S_n + 1
+    }
+  }
+  a_n <- sum(1 / (1:(n - 1)))
+  return(S_n / a_n)
+}
+
+# Tajima estimator: theta_T = mean number of differences between two sequences
+theta_tajima = function(sample_seq) {
+  n <- nrow(sample_seq)
+  sum_different <- 0
+  for (i in 1:(n - 1)) {
+    for (j in (i + 1):n) {
+      sum_different <- sum_different + sum(sample_seq[i, ] != sample_seq[j, ])
+    }
+  }
+  return(sum_different / (n * (n - 1) / 2))   # mean over the n(n-1)/2 pairs
+}
+```
+
+## Simulation
+
+`simulation_one_pop` follows one population for Tmax generations. `simulator_mutation_drift_multi_pop` runs nb_pop populations for each population size, starting either from random states (H₀ ≈ 0.5) or from a population where everyone carries 0 (H₀ = 0). `count_substitutions` counts the fixations of new mutations (used for Q2).
+
+```{r simulation-functions}
+# Simulate one population for Tmax generations
+simulation_one_pop = function(population, N, L, mu, status, position, Tmax = 5) {
+
+  diversity        <- rep(NA, Tmax + 1)
+  allele_site_traj <- rep(NA, Tmax + 1)
+
+  # Generation 0
+  diversity[1]        <- compute_div(population, N, L)
+  allele_site_traj[1] <- track_site_trajectory(status, position, population, N)
+
+  # Generations 1 to Tmax
+  for (t in 1:Tmax) {
+    population <- next_pop_with_mutation(pop = population, N = N, L = L, mu = mu)$new_population
+    diversity[t + 1]        <- compute_div(population, N, L)
+    allele_site_traj[t + 1] <- track_site_trajectory(status, position, population, N)
+  }
+
+  return(list(
+    final_population = population,
+    diversity = diversity,
+    allele_site_traj = allele_site_traj
+  ))
+}
+
+# Simulate nb_pop populations for each size in N_values (one mu)
+#   start_state = "random": random states (H0 = 0.5)
+#   start_state = "zero"  : everyone carries 0 (H0 = 0)
+# Results stored by size: $diversity[["50"]][[i]], $final_populations[["50"]][[i]]
+simulator_mutation_drift_multi_pop = function(mu, N_values, L, possible_states, Tmax,
+                                              start_state, nb_pop, status, position) {
+  Size_list         <- c()
+  final_populations <- list()   # one sub-list per N
+  diversity_lists   <- list()   # one sub-list per N
+
+  for (N in N_values) {
+    Size_list <- c(Size_list, N)
+    name <- as.character(N)  
+
+    final_populations[[name]] <- list()
+    diversity_lists[[name]]   <- list()
+
+    for (i in 1:nb_pop) {
+      # New starting population for each simulation
+      if (start_state == "random") {
+        pop0 <- generate_initial_generation(N, L, possible_states)   # H0 = 0.5
+      } else {
+        pop0 <- matrix(0, nrow = N, ncol = L)                        # H0 = 0
+      }
+
+      results <- simulation_one_pop(pop0, N, L, mu, status = status,
+                                    position = position, Tmax = Tmax * N)
+
+      final_populations[[name]][[i]] <- results$final_population
+      diversity_lists[[name]][[i]]   <- results$diversity
+    }
+  }
+
+  return(list(
+    population_size   = Size_list,
+    final_populations = final_populations,
+    diversity         = diversity_lists
+  ))
+}
+
+# Convert the simulator output into a table: mu, N, pop, start, gen, H
+sim_to_dataframe = function(sim, mu, start) {
+  bind_rows(lapply(names(sim$diversity), function(name) {
+    bind_rows(lapply(seq_along(sim$diversity[[name]]), function(i) {
+      H <- sim$diversity[[name]][[i]]
+      data.frame(mu = mu, N = as.numeric(name), pop = i, start = start,
+                 gen = seq_along(H) - 1, H = H)
+    }))
+  }))
+}
+
+# Mean diversity over populations at each generation, with the theoretical
+# equilibrium of our model (2 states per site, haploid):
+#   theta = 2 mu N
+#   H_eq  = theta / (1 + 2 theta)
+mean_diversity = function(df) {
+  df %>%
+    group_by(mu, N, start, gen) %>%
+    summarise(H = mean(H), .groups = "drop") %>%
+    mutate(N_f   = factor(N),
+           mu_f  = factor(mu),
+           theta = 2 * mu * N,
+           H_eq  = theta / (1 + 2 * theta))
+}
+
+# Count substitutions (fixations of new mutations)
+# A site is "fixed" when all individuals carry the same state.
+# A substitution = a site goes from one fixed state to the OTHER fixed state.
+count_substitutions = function(N, L, mu, nb_gen) {
+
+  pop         <- matrix(0, nrow = N, ncol = L)  # start: everyone carries 0
+  fixed_state <- rep(0, L)                      # last fixed state of each site
+  polymorphic <- rep(FALSE, L)                  # is the site polymorphic?
+  start_gen   <- rep(NA, L)                     # generation where the phase started
+
+  n_sub     <- 0           # number of substitutions
+  n_phases  <- 0           # number of mutations that appeared on a fixed site
+  fix_times <- c()         # duration of the phases that ended in a fixation
+
+  for (t in 1:nb_gen) {
+
+    # Next generation, then frequency of state 1 at each site
+    pop <- next_pop_with_mutation(pop = pop, N = N, L = L, mu = mu)$new_population
+    p   <- colMeans(pop)
+
+    for (i in 1:L) {
+      if (p[i] > 0 && p[i] < 1) {
+        # Polymorphic site: has a mutation just appeared?
+        if (!polymorphic[i]) {
+          polymorphic[i] <- TRUE
+          start_gen[i]   <- t
+          n_phases       <- n_phases + 1      # a mutation appears (not a substitution)
+        }
+      } else if (polymorphic[i]) {
+        # The site is fixed again: end of the polymorphic phase
+        polymorphic[i] <- FALSE
+        if (p[i] != fixed_state[i]) {         # fixed in the OTHER state: SUBSTITUTION
+          n_sub          <- n_sub + 1
+          fix_times      <- c(fix_times, t - start_gen[i])
+          fixed_state[i] <- p[i]
+        }                                     # otherwise: the mutation was lost
+      }
+    }
+  }
+
+  return(list(n_sub = n_sub, n_phases = n_phases, fix_times = fix_times))
+}
+```
+
+
+# Q1. Diversity over time and equilibrium
+
+Drift removes diversity (−H/N per generation) and mutation creates it. With two states per site, the change in diversity per generation is
+
+ΔH = −H/N + 2μ(1 − 2H),
+
+and the equilibrium (ΔH = 0) is
+
+**H_eq = 2μN / (1 + 4μN) = θ / (1 + 2θ), with θ = 2μN.**
+
+The time scale of drift is N generations, so we also plot diversity against generations / N.
+
+
+**What μ refers to.** In our model, μ is a rate per site with back mutations, which gives H_eq = θ/(1 + 2θ), limited at  1/2. 
+
+The lecture formula θ/(1 + θ) assumes infinite alleles, with no back mutation. 
+
+## Q1.1 Diversity over time for one population (random start, H₀ ≈ 0.5)
+
+```{r Q1-one-pop}
+N_one  <- 50
+mu_one <- 0.001
+
+pop0 <- generate_initial_generation(N = N_one, L = L, possible_states = possible_states)
+
+res_one_pop_sim <- simulation_one_pop(pop0, N = N_one, L = L, mu = mu_one,
+                                      status = status, position = position,
+                                      Tmax = Tmax * N_one)
+
+theta_one <- 2 * mu_one * N_one
+H_eq_one  <- theta_one / (1 + 2 * theta_one)     # equilibrium of our model
+
+one_pop_results <- data.frame(diversity   = res_one_pop_sim$diversity,
+                              allele_traj = res_one_pop_sim$allele_site_traj,
+                              generation  = 0:(Tmax * N_one))
+
+ggplot(one_pop_results, aes(x = generation, y = diversity)) +
+  geom_line() +
+  geom_hline(yintercept = H_eq_one, linetype = "dashed", color = "red") +
+  labs(x = "Generation t", y = "Diversity H(t)",
+       title = paste0("Diversity of one population · N = ", N_one, " · μ = ", mu_one),
+       subtitle = paste0("Dashed: H_eq = θ/(1+2θ) = ", round(H_eq_one, 3))) +
+  theme_minimal()
+
+ggplot(one_pop_results, aes(x = generation, y = allele_traj)) +
+  geom_line() +
+  labs(x = "Generation t", y = "Frequency x(t)",
+       title = paste0("Allele ", status, " trajectory · site ", position)) +
+  theme_minimal()
+```
+
+Diversity starts at about 0.5 and decreases, as with drift alone, but it does not reach 0: mutation keeps creating new variation, and diversity fluctuates around the equilibrium H_eq. The allele frequency can fix or be lost, but mutation brings it back to a polymorphic state from time to time.
+
+## Q1.2 Diversity over time for multiple populations
+
+We simulate four population sizes with μ fixed, from two starting points: H₀ ≈ 0.5 (random) and H₀ = 0 (everyone carries 0).
+
+```{r Q1-multi-pop}
+sim_H0_0.5 <- simulator_mutation_drift_multi_pop(mu = mu_Q1, N_values = N_values_Q1, L = L,
+                                                 possible_states = possible_states, Tmax = Tmax,
+                                                 start_state = "random", nb_pop = nb_pop,
+                                                 status = status, position = position)
+
+sim_H0_0   <- simulator_mutation_drift_multi_pop(mu = mu_Q1, N_values = N_values_Q1, L = L,
+                                                 possible_states = possible_states, Tmax = Tmax,
+                                                 start_state = "zero", nb_pop = nb_pop,
+                                                 status = status, position = position)
+
+df_Q1 <- rbind(sim_to_dataframe(sim_H0_0.5, mu_Q1, "H0=0.5"),
+               sim_to_dataframe(sim_H0_0,   mu_Q1, "H0=0"))
+H_Q1  <- mean_diversity(df_Q1)
+eq_Q1 <- H_Q1 %>% distinct(N, N_f, theta, H_eq)
+
+knitr::kable(eq_Q1 %>% select(N, theta, H_eq), digits = 4,
+             caption = "Theoretical equilibrium for each population size")
+```
+
+### Diversity against generations
+
+Each population size has its own colour; the dashed line in the same colour is its theoretical equilibrium.
+
+```{r Q1-generations}
+plot_Q1_generations = function(start_chosen) {
+  ggplot(filter(H_Q1, start == start_chosen), aes(gen, H, colour = N_f)) +
+    geom_line(linewidth = 0.8) +
+    geom_hline(data = eq_Q1, aes(yintercept = H_eq, colour = N_f),
+               linetype = "dashed") +
+    labs(x = "Generation", y = "Mean diversity H", colour = "N",
+         title = paste0("Diversity over time · start ", start_chosen, " · μ = ", mu_Q1),
+         subtitle = "Solid: simulation · dashed: H_eq = 2μN / (1 + 4μN)")
+}
+
+plot_Q1_generations("H0=0")
+plot_Q1_generations("H0=0.5")
+```
+
+Starting from H₀ = 0, diversity rises; starting from H₀ = 0.5, it falls. Both converge to the same equilibrium value, which is higher for larger N: mutation has more time to create diversity before drift removes it.
+
+### Diversity against the time scale (generations / N)
+
+```{r Q1-scaled}
+plot_Q1_scaled = function(start_chosen) {
+  ggplot(filter(H_Q1, start == start_chosen), aes(gen / N, H, colour = N_f)) +
+    geom_line(linewidth = 0.8) +
+    geom_hline(data = eq_Q1, aes(yintercept = H_eq, colour = N_f),
+               linetype = "dashed") +
+    labs(x = "Generations / N", y = "Mean diversity H", colour = "N",
+         title = paste0("Diversity against the time scale · start ", start_chosen,
+                        " · μ = ", mu_Q1),
+         subtitle = "Dashed: H_eq = 2μN / (1 + 4μN)")
+}
+
+plot_Q1_scaled("H0=0")
+plot_Q1_scaled("H0=0.5")
+```
+
+With time measured in units of N generations, all population sizes reach equilibrium after a few units of t/N:  the time scale of drift is N generations.
+
+### Simulated equilibrium
+
+The simulated equilibrium is the mean diversity over all generations and all populations, starting from H₀ = 0
+
+```{r Q1-equilibrium}
+
+eq_sim_Q1 <- H_Q1 %>%
+  filter(start == "H0=0") %>%                  # one starting point: everyone carries 0
+  group_by(N, theta, H_eq) %>%
+  summarise(H_eq_simulated = mean(H), .groups = "drop")
+
+knitr::kable(eq_sim_Q1, digits = 4,
+             caption = paste0("Simulated vs theoretical equilibrium (start H0 = 0, μ = ", mu_Q1, ")"))
+
+
+```
+The simulated equilibrium is close to the theoretical value θ/(1 + 2θ) for every N. 
+The equilibrium increases with N (from 0.016 for N = 10 to 0.132 for N = 100): in a larger population, drift is slower, so mutation has more time to create diversity before it is removed.
+
+
+# Q2. Fixation rate of new mutations
+
+**Substitution:** replacement of one allelic state by another in the whole population.
+
+- At each site, N·μ new mutations appear per generation, and each neutral mutation fixes with probability 1/N
+- The fixation (substitution) rate is therefore N·μ × 1/N = μ per site and per generation, independent of N
+- For a sequence of L sites, the rate is L·μ
+- A mutation that fixes takes about 2N generations
+
+**Overview of substitution count simulation: ** 
+we start from H₀ = 0 (all sites fixed to allele 0) and follow each site at each generation. When a fixed site (0 or 1) becomes polymorphic, a mutation has appeared. When it becomes fixed again in the other state, it is a substitution;if it returns to the same state, the mutation was lost. 
+
+
+```{r Q2}
+table_Q2 <- data.frame()
+for (N in N_values_Q2) {
+  r <- count_substitutions(N, L, mu_Q2, nb_gen_Q2)
+  table_Q2 <- rbind(table_Q2, data.frame(
+    N                     = N,
+    nb_substitutions      = r$n_sub,
+    nb_mutation_sim       = r$n_phases / (L * nb_gen_Q2),  
+    nb_mutation_theory    = mu_Q2 * N,
+    fixation_rate_sim     = r$n_sub / (L * nb_gen_Q2),      # per site and per generation
+    fixation_rate_theory  = mu_Q2,                          # = mu
+    fixation_time_sim     = mean(r$fix_times),              # mean duration of a fixation
+    fixation_time_theory  = 2 * N,
+    P_fix_sim             = r$n_sub / r$n_phases,           # fixed mutations / mutations
+    P_fix_theory          = 1 / N
+  ))
+}
+
+knitr::kable(table_Q2, digits = 4,
+             caption = paste0("Fixation of new mutations: simulation vs theory (μ = ", mu_Q2, ")"))
+```
+
+For N = 10 and 20, the simulation follows the theory. About μN new mutations appear per site and per generation, each fixes with probability 1/N, so the fixation rate is μN × 1/N = μ = 0.001, independent of N. A mutation that fixes takes about 2N generations
+
+For N = 50 and 100, mutations are more frequent, so we have new mutation that appears on a site that is still polymorphic, and our counting merges it with the previous one. The diffrence in our results come potentially from our counting method! 
+
+
+# Q3. Estimating θ from a sample of sequences
+
+For each population size, we draw n = 10 sequences from each final population (start H₀ = 0, at equilibrium after Tmax·N generations) and estimate θ in the two ways seen in the lecture:
+
+- **Watterson:** θ_W = S_n / a_n, where S_n is the number of polymorphic sites and a_n = 1 + 1/2 + … + 1/(n − 1).
+- **Tajima:** θ_T = π, the mean number of differences between two sequences.
+
+Tajima's D = θ_T − θ_W should be close to 0 for a neutral population of constant size. 
+
+```{r Q3}
+# Estimate theta (Watterson and Tajima) from samples of the final populations
+#   final_pops: list of final populations of one simulation (one per replicate)
+#   For each population, draw n sequences and compute both estimators,
+#   then average over populations.
+estimate_theta = function(final_pops, mu, N, n) {
+  theta_W <- c()
+  theta_T <- c()
+  for (i in seq_along(final_pops)) {
+    smp     <- sample_sequences(final_pops[[i]], n)
+    theta_W <- c(theta_W, theta_watterson(smp))
+    theta_T <- c(theta_T, theta_tajima(smp))
+  }
+  data.frame(mu = mu, N = N,
+             theta_expected = 2 * mu * N * L,
+             theta_W  = mean(theta_W),
+             theta_T  = mean(theta_T))
+}
+
+table_Q3 <- data.frame()
+for (N in N_values_Q1) {
+  table_Q3 <- rbind(table_Q3,
+    estimate_theta(sim_H0_0$final_populations[[as.character(N)]], mu_Q1, N, n_sample))
+}
+
+knitr::kable(table_Q3, digits = 3,
+             caption = "θ estimated from samples of 10 sequences (mean over populations)")
+```
+
+For small N (θ = 2μN = 0.02 and 0.04 per site), both estimators give the expected value 2μNL, and θ_W ≈ θ_T.
+
+For N = 50 and 100, θ per site is larger than both estimators. This probably because with bigger N, a site can mutate several times (including back mutations 1 → 0) → θ is underestimated
+
+θ_W is slightly more affected than θ_T, because it only counts whether a site is polymorphic.
+
+# Q4. Infinite alleles and infinite sites
+
+Both approximations need the same condition: θ = 2μN ≪ 1.
+
+In the infinite alleles, each mutation creates a new allele, never seen before.
+In our model, a site has only two states (0 and 1). 
+
+When mutations are rare, a mutation almost always hits a site where everyone is the same, so it really creates something new, and both models give H_eq ≈ θ. 
+
+
+We fix N = 50, start from H₀ = 0 and use μ = 0.0001, 0.001, 0.01 and 0.1, so that θ = 2μN = 0.01, 0.1, 1 and 10.
+
+```{r Q4-simulation}
+sim_H0_0_Q4 <- list()
+for (m in mu_values_Q4) {
+  sim_H0_0_Q4[[as.character(m)]] <- simulator_mutation_drift_multi_pop(
+    mu = m, N_values = N_Q4, L = L, possible_states = possible_states, Tmax = Tmax,
+    start_state = "zero", nb_pop = nb_pop, status = status, position = position)
+}
+
+df_Q4 <- bind_rows(lapply(mu_values_Q4, function(m) {
+  sim_to_dataframe(sim_H0_0_Q4[[as.character(m)]], m, "H0=0")
+}))
+H_Q4 <- mean_diversity(df_Q4)       # mean diversity per generation, theta and H_eq
+```
+
+## All values of θ on one graph
+
+```{r Q4-all-theta}
+ggplot(H_Q4, aes(gen, H, colour = factor(theta))) +
+  geom_line(linewidth = 0.8) +
+  geom_hline(aes(yintercept = H_eq, colour = factor(theta)), linetype = "dashed") +
+  geom_hline(yintercept = 0.5, linetype = "dotted") +
+  labs(x = "Generation", y = "Mean diversity H", colour = "θ = 2μN",
+       title = paste0("N = ", N_Q4, ": diversity for several values of θ"),
+       subtitle = "Dashed: H_eq = θ/(1+2θ) · dotted: 1/2")
+```
+
+As θ goes from 0.01 to 10, the equilibrium rises but never exceeds 1/2 (maximum diversity with two alleles).
+
+## Simulated vs theoretical equilibrium values
+
+In the biallelic model, H_eq = θ/(1 + 2θ).
+
+```{r Q4-equilibrium}
+eq_sim_Q4 <- H_Q4 %>%
+  group_by(theta, mu, H_eq) %>%
+  summarise(H_eq_simulated = mean(H), .groups = "drop")
+
+knitr::kable(eq_sim_Q4, digits = 6,
+             caption = "N = 50: simulated vs theoretical equilibrium")
+```
+
+The simulated values are close to θ/(1 + 2θ) for every value of θ. 
+
+## Small θ: the biallelic model behaves like the infinite alleles model
+
+When θ = 2μN is small, a site almost never carries two mutations at the same time, so each new mutation creates an allele that is absent from the population. The biallelic model then gives the same equilibrium as the infinite alleles model: θ/(1 + 2θ) ≈ θ/(1 + θ) ≈ θ.
+
+```{r Q4-small-theta}
+theta_min <- min(H_Q4$theta)
+d_min     <- filter(H_Q4, theta == theta_min)
+
+H_eq_biallelic <- theta_min / (1 + 2 * theta_min)   # our model
+H_eq_infinite  <- theta_min / (1 + theta_min)       # infinite alleles model
+
+ggplot(d_min, aes(gen, H)) +
+  geom_line(linewidth = 0.8) +
+  geom_hline(yintercept = H_eq_biallelic, linetype = "dashed", colour = "blue") +
+  geom_hline(yintercept = H_eq_infinite,  linetype = "dotted", colour = "red") +
+  labs(x = "Generation", y = "Mean diversity H",
+       title = paste0("N = ", N_Q4, " · θ = ", theta_min),
+       subtitle = paste0("Blue: biallelic θ/(1+2θ) = ", signif(H_eq_biallelic, 3),
+                         " · red: infinite alleles θ/(1+θ) = ", signif(H_eq_infinite, 3)))
+```
+
+The two theoretical lines are almost on top of each other, and the simulated diversity converges to both. The mean diversity is very noisy here, because with such a small θ only a few sites are polymorphic at any time.
+
+## The two models as a function of θ
+
+
+```{r Q4-two-models}
+eq_sim_Q4 <- H_Q4 %>%
+  group_by(theta, mu, H_eq) %>%
+  summarise(H_eq_simulated = mean(H), .groups = "drop") %>%
+  mutate(H_eq_infinite_alleles = theta / (1 + theta))    # lecture: infinite alleles model
+
+knitr::kable(eq_sim_Q4, digits = 4,
+             caption = "N = 50: our model (H_eq), simulation and infinite alleles model")
+
+```
+
+For small θ (0.01 and 0.1), our model and the infinite alleles model give almost the same equilibrium. For large θ (1 and 10), they are very different: our model stays below 1/2, while the infinite alleles model goes up to 0.91. So our model behaves like the infinite alleles model only when θ is small.
+

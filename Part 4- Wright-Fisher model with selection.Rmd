@@ -1,0 +1,466 @@
+---
+title: "Wright-Fisher model with selection"
+output: html_document
+date: "2026-12-14"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+```
+
+We study the effects of selection, mutation and genetic drift on beneficial mutations in a finite population.
+
+The population follows a Wright-Fisher model with selection. State 1 has selection coefficient s > 0, state 0 has 0. The fitness of an individual is w = 1 + Σ s over its sites. Each generation follows these steps:
+
+1. normalise the fitness: w' = w / ⟨w⟩;
+2. weight each individual by its frequency: p_i = w'_i · x_i;
+3. sample N offspring in a multinomial of probabilities p.
+
+The plan:
+
+1. **One site, no mutation (L = 1, μ = 0):** follow one mutation until it is fixed or lost.
+2. **L = 30 sites with a very small mutation rate (μ = 10⁻⁵):** mutations appear at random, but rarely enough that, most of the time, only one mutation is active.
+3. **Replicates:** 50 populations for each value of s, pooled to estimate the probability of fixation and the fixation time.
+4. **Substitutions:** how fast they accumulate, effect of N, effect of μ on the substitution rate, and competition between mutations when μ is large.
+
+
+# Parameters
+
+```{r parameters}
+N        <- 100                   # population size
+L        <- 50                    # number of sites
+mu       <- 0.00001               # very small mutation rate per site and per generation
+S_0      <- 0                     # selection coefficient of state 0
+s_values <- c(0.1, 0.001, 0.0002) # strong (Ns = 10), weak (Ns = 0.1), weak (Ns = 0.02)
+case     <- c("strong selection", "weak selection", "weak selection")
+set.seed(2026)
+Tmax     <- 10
+nb_gen   <- Tmax * N              # generations per simulation
+nb_sim   <- 50                    # number of populations to simulate per value of s
+
+set.seed(2026)
+N * L * mu                        # new mutations per generation
+```
+
+
+# Functions
+
+```{r functions}
+# Fitness of each individual: w = 1 + sum of the selection coefficients at its sites
+compute_fitness = function(population, S_1) {
+  n_ones  <- rowSums(population == 1)
+  n_zeros <- ncol(population) - n_ones
+  return(1 + S_1 * n_ones + S_0 * n_zeros)
+}
+
+# Step 1: w' = w / <w>, with <w> = sum(x_i * w_i)
+fitness_normalisation = function(w_vect, x_vect) {
+  mean_w <- sum(x_vect * w_vect)
+  return(w_vect / mean_w)
+}
+
+# Step 2: p_i = w'_i * x_i (each individual is a class, x_i = 1/N)
+compute_probabilities = function(w, population) {
+  N <- nrow(population)
+  x <- rep(1 / N, N)
+  return(fitness_normalisation(w, x) * x)
+}
+
+# Step 3: sample the offspring of each individual through
+# Multinomial(N, p), then each offspring has a probability mu of mutation per site
+next_pop_with_selection = function(pop, N, L, mu, S_1) {
+  w <- compute_fitness(pop, S_1)
+  p <- compute_probabilities(w, pop)
+  # one sample: each of the N newborns picks a parent among the individuals with
+  # probabilities p --> returns how many offspring each individual has
+  nb_offspring <- rmultinom(1, size = N, prob = p)[, 1]
+  parents      <- rep(1:nrow(pop), times = nb_offspring)
+  offspring    <- pop[parents, , drop = FALSE]
+  mutation_sites <- matrix(runif(N * L) < mu, nrow = N, ncol = L)
+  new_pop <- ifelse(mutation_sites, 1 - offspring, offspring)   # 0 -> 1 or 1 -> 0
+  return(list(new_population = new_pop, parents = parents,
+              mutation_sites = mutation_sites))
+}
+
+# Trajectory of one mutation on one site (L = 1, mu = 0) until it is fixed or lost
+single_mutation = function(N, S_1, L = 1, mu = 0) {
+  pop       <- matrix(0, nrow = N, ncol = L)
+  pop[1, 1] <- 1                                 # one mutant: allele 1 at frequency 1/N
+  freq      <- mean(pop[, 1])
+  while (freq[length(freq)] > 0 && freq[length(freq)] < 1) {
+    pop  <- next_pop_with_selection(pop, N, L, mu, S_1)$new_population
+    freq <- c(freq, mean(pop[, 1]))              # frequency of allele 1 at the site
+  }
+  return(list(freq = freq, fixed = freq[length(freq)] == 1, time = length(freq) - 1))
+}
+
+# Simulate one population: frequency of allele 1 at each site, at each generation
+simulate_selection = function(N, L, mu, nb_gen, S_1) {
+  pop  <- matrix(0, nrow = N, ncol = L)           # start state: everyone carries 0
+  freq <- matrix(NA, nrow = nb_gen + 1, ncol = L) # generations x sites
+  freq[1, ] <- colMeans(pop)
+  for (t in 1:nb_gen) {
+    pop <- next_pop_with_selection(pop, N, L, mu, S_1)$new_population
+    freq[t + 1, ] <- colMeans(pop)
+  }
+  return(list(freq = freq, final_population = pop))
+}
+
+# Follow each beneficial mutation (0 -> 1) until the site is fixed again
+# (at 1: fixed; at 0: lost). Mutations still polymorphic at the end are not counted.
+# Returns  outcome:   TRUE if the 0 -> 1 mutation is fixed, FALSE if lost
+#          durations: time until fixation or loss
+#          starts:    generation in which the mutation appears
+#          sites:     site of the mutation
+beneficial_events = function(freq) {
+  outcome   <- c()
+  durations <- c()
+  starts    <- c()
+  sites     <- c()
+  for (i in 1:ncol(freq)) {                                  # for each site i
+    fixed_state <- 0
+    start <- NA
+    for (t in 2:nrow(freq)) {
+      f <- freq[t, i]                                        # frequency of 1 at generation t
+      if (f > 0 && f < 1 && is.na(start)) {                  # a mutation appears
+        start <- t
+      } else if ((f == 0 || f == 1) && !is.na(start)) {      # the site is fixed or lost
+        if (fixed_state == 0) {                              # it was a 0 -> 1 mutation
+          outcome   <- c(outcome, f == 1)                    # TRUE = fixed, FALSE = lost
+          durations <- c(durations, t - start)
+          starts    <- c(starts, start)
+          sites     <- c(sites, i)
+        }
+        fixed_state <- f
+        start <- NA
+      }
+    }
+  }
+  return(list(outcome = outcome, durations = durations, starts = starts, sites = sites))
+}
+
+# Trajectories of the fixed mutations of a list of populations, aligned on their start
+fixed_trajectories = function(freq_list) {
+  traj_list <- list()
+  for (freq in freq_list) {
+    ev <- beneficial_events(freq)
+    for (j in which(ev$outcome)) {
+      rows <- (ev$starts[j] - 1):(ev$starts[j] + ev$durations[j])   # from 0 to fixation
+      traj_list[[length(traj_list) + 1]] <- freq[rows, ev$sites[j]]
+    }
+  }
+  return(traj_list)
+}
+
+# Mean trajectory: after fixation the frequency stays at 1
+mean_curve = function(traj_list, t_max) {
+  M <- sapply(traj_list, function(tr) {
+    tr <- c(tr, rep(1, max(0, t_max + 1 - length(tr))))
+    tr[1:(t_max + 1)]
+  })
+  return(rowMeans(M))
+}
+
+# Kimura: probability of fixation of an allele at frequency x
+# (new mutation: x = 1/N, so 2Nsx = 2s)
+P_fix_kimura = function(N, s, x = 1 / N) {
+  return(ifelse(s == 0, x,
+                (1 - exp(-2 * N * s * x)) / (1 - exp(-2 * N * s))))
+}
+
+# Time to go from x0 to 1 - x0 under selection: Δt ≈ (2/s) ln(1/x0)
+# (new mutation: x0 = 1/N). Under drift (Ns < 1): about 2N
+sweep_time_theory = function(N, s, x0 = 1 / N) {
+  ifelse(N * s < 1, 2 * N, (2 / s) * log(1 / x0))
+}
+```
+
+
+# Theory
+
+A new mutation starts at x₀ = 1/N.
+
+- **Selection vs drift:** the key parameter is Ns. Ns ≫ 1: selection wins. Ns ≪ 1: drift wins, the mutation behaves as neutral.
+- **Probability of fixation (Kimura):** P_fix = (1 − e^(−2s)) / (1 − e^(−2Ns)) ≈ 2s if Ns ≫ 1, ≈ 1/N if Ns ≪ 1.
+- **Establishment:** below x_e = 1/(Ns), drift dominates.
+- **Fixation time:** about (2/s) ln N generations when Ns ≫ 1; close to 2N under drift.
+
+
+# Part 1 – Single beneficial mutations
+
+## 1.1 One site
+
+One mutant on one site, L = 1, μ = 0. For each value of s, we repeat until a run fixes or we reach 100 tries. Grey: lost mutations; red: the fixed one. Blue: establishment frequency 1/(Ns) and sweep time (2/s) ln N.
+
+```{r one-site}
+max_tries <- 100
+
+table_one_site <- data.frame()
+for (k in seq_along(s_values)) {
+  S_1 <- s_values[k]
+  trajectories <- list()
+  i <- 0
+  repeat {
+    i   <- i + 1
+    res <- single_mutation(N, S_1)
+    trajectories[[i]] <- res$freq                # save trajectory
+    if (res$fixed || i >= max_tries) break       # first run that fixes (or give up)
+  }
+
+  t_max <- max(sapply(trajectories, length)) - 1
+  plot(NA, xlim = c(0, t_max), ylim = c(0, 1),
+       xlab = "Generation", ylab = "Frequency of allele 1",
+       main = paste0(case[k], " · N = ", N, " · s = ", S_1, " · Ns = ", N * S_1,
+                     " · ", i, " tries"))
+  # Lost mutations in grey, the fixed one in red (drawn last, on top)
+  for (traj in trajectories) {
+    lines(0:(length(traj) - 1), traj, col = "grey")
+  }
+  abline(h = 1 / (N * S_1), col = "blue", lty = 2)        # establishment frequency
+  if (res$fixed) {
+    lines(0:res$time, res$freq, col = "red", lwd = 2)
+    abline(v = (2 / S_1) * log(N), col = "blue", lty = 2)
+  }
+  legend("topleft", bty = "n", legend = c("lost", "fixed"),
+         col = c("grey", "red"), lwd = c(1, 2))
+
+  table_one_site <- rbind(table_one_site, data.frame(
+    case = case[k], s = S_1, Ns = N * S_1,
+    fixed           = res$fixed,
+    nb_tries        = i,                         # about 1 / P_fix on average
+    P_fix_kimura    = P_fix_kimura(N, S_1),
+    fix_time        = res$time,
+    fix_time_theory = sweep_time_theory(N, S_1),
+    neutral_time_2N = 2 * N))
+}
+knitr::kable(table_one_site, digits = 4, caption = "One run per value of s (L = 1, μ = 0)")
+```
+
+- **Strong selection (Ns = 10):** most mutations are lost within a few generations, while still below the establishment frequency 1/(Ns) = 0.1. Here the first fixation came after `r table_one_site$nb_tries[1]` tries (about 1/P_fix ≈ 5.5 on average). The fixed mutation sweeps in an S-shaped curve, in `r table_one_site$fix_time[1]` generations, below the theoretical (2/s) ln N ≈ 92: a mutation that fixes is one that was lucky at the start.
+- **Weak selection (Ns = 0.1 and 0.02):** the line 1/(Ns) is out of the plot, so the mutation never "establishes". It wanders like a neutral mutation and fixes in `r table_one_site$fix_time[2]` and `r table_one_site$fix_time[3]` generations, close to the neutral value 2N = 200. One run is not enough to estimate P_fix: this is done with replicates in 1.3.
+
+
+## 1.2 A population with L = 30 sites
+
+Mutations now appear by themselves at rate μ = 10⁻⁵ (about N·L·μ = 0.03 per generation), so most of the time a single one is active.
+
+```{r population-sweeps}
+for (k in seq_along(s_values)) {
+  S_1  <- s_values[k]
+  freq <- simulate_selection(N, L, mu, nb_gen, S_1)$freq
+
+  matplot(0:nb_gen, freq, type = "l", lty = 1, col = 1:L, ylim = c(0, 1),
+          xlab = "Generation", ylab = "Frequency of allele 1",
+          main = paste0(case[k], " · s = ", S_1, " · Ns = ", N * S_1))
+}
+```
+
+- **Strong selection:** a few mutations sweep quickly to 1, one after the other.
+- **Weak selection:** mutations wander at low frequency and are almost all lost, like neutral ones.
+
+
+## 1.3 Multiple populations: 50 populations per value of s
+
+We pool the mutations of 50 populations.
+
+```{r replicates, cache = TRUE, cache.extra = list(N, L, mu, nb_gen, nb_sim, s_values)}
+replicates <- list()
+for (S_1 in s_values) {
+  replicates[[as.character(S_1)]] <- lapply(1:nb_sim, function(r) {
+    simulate_selection(N, L, mu, nb_gen, S_1)$freq
+  })
+}
+```
+
+```{r results}
+results <- data.frame()
+for (k in seq_along(s_values)) {
+  S_1 <- s_values[k]
+  fixed <- c()
+  time  <- c()
+  for (freq in replicates[[as.character(S_1)]]) {
+    ev    <- beneficial_events(freq)
+    fixed <- c(fixed, ev$outcome)
+    time  <- c(time,  ev$durations)
+  }
+  results <- rbind(results, data.frame(
+    case = case[k], s = S_1, Ns = N * S_1,
+    nb_mutations    = length(fixed),
+    nb_fixed        = sum(fixed),
+    P_fix_sim       = mean(fixed),
+    P_fix_kimura    = P_fix_kimura(N, S_1),
+    P_fix_neutral   = 1 / N,
+    fix_time_sim    = mean(time[fixed]),          # fixed mutations only
+    fix_time_theory = sweep_time_theory(N, S_1)))
+}
+knitr::kable(results, digits = 4,
+             caption = paste0(nb_sim, " populations per value of s"))
+```
+
+One mean curve per value of s: the trajectories of the fixed mutations, aligned on the generation where they appeared, then averaged.
+
+```{r sweep-mean}
+col_sweep <- c("pink", "skyblue", "orange")
+t_max     <- 2 * N                                # 200 generations shown
+
+plot(NA, xlim = c(0, t_max), ylim = c(0, 1),
+     xlab = "Generations since the mutation appeared", ylab = "Mean frequency of allele 1",
+     main = paste0("Sweep for each value of s · N = ", N, " · ", nb_sim, " populations"))
+for (k in seq_along(s_values)) {
+  traj_list <- fixed_trajectories(replicates[[as.character(s_values[k])]])
+  lines(0:t_max, mean_curve(traj_list, t_max), col = col_sweep[k], lwd = 3)
+}
+legend("bottomright", bty = "n", legend = paste0("s = ", s_values, " (Ns = ", N * s_values, ")"),
+       col = col_sweep, lwd = 3)
+```
+
+Strong selection (s = 0.1, Ns = 10): the pink curve rises fast and regularly, in an S-shape: the sweep is driven by selection
+
+Weak selection (s = 0.001 and 0.0002, Ns ≪ 1): the blue and orange curves rise slowly and irregularly.
+
+When does drift win, when does selection win?
+
+- *Ns = 10, selection wins*: P_fix = 0.131, 13 % of the beneficial mutations fixed, more than the neutral value 1/N = 0.01. The mean fixation time (79 generations) is close to (2/s) ln N ≈ 92, less than 2N = 200( as neutral case ). Under strong selection, most beneficial mutations are lost.
+- *Ns = 0.02 and 0.1, drift wins*: P_fix =0.01= 0.008≈ 1/N and the fixation time is close to 2N. The advantage is invisible, the mutation behaves as neutral.
+
+The boundary is Ns ≈ 1: selection beats drift when s is larger than 1/N.
+
+
+# Part 2 – Substitutions
+
+A substitution is a mutation that reaches fixation: state 1 replaces state 0 in the whole population. The rate of accumulation is
+
+**r = number of fixed substitutions / number of generations**
+
+Theory: on each site, μN beneficial mutants appear per generation, and each fixes with P_fix ≈ 2s. The rate of fixation per site is therefore R = 2Nμs: it depends on N, μ and s. With L sites:
+
+**r_theory = L · 2Nμs**
+
+This holds when beneficial mutations fix one at a time, and while few sites are already fixed (a site fixed at 1 cannot be substituted again).
+
+```{r substitution-functions}
+S_sub      <- 0.1                                 # strong selection (Ns = 10)
+nb_gen_sub <- 1000
+
+# Generations of all fixations in one population
+fixation_times = function(freq) {
+  ev <- beneficial_events(freq)
+  sort((ev$starts + ev$durations)[ev$outcome])
+}
+
+# Theory: rate of fixation per site R = 2 N mu s, times L sites
+r_theory = function(N, L, mu, s) L * 2 * N * mu * s
+
+# Number of substitutions in a list of populations
+count_subs = function(freq_list) {
+  total <- 0
+  for (freq in freq_list) {
+    total <- total + sum(beneficial_events(freq)$outcome)   # number of fixed mutations
+  }
+  return(total)
+}
+```
+
+## 2.1 How fast do substitutions accumulate?
+
+```{r accumulation}
+freq <- simulate_selection(N, L, mu, nb_gen_sub, S_sub)$freq
+fix_times <- fixation_times(freq)
+r_sim_one <- length(fix_times) / nb_gen_sub
+
+cat("rate (simulation) =", r_sim_one,
+    "\nrate (theory: L·2Nμs) =", r_theory(N, L, mu, S_sub), "\n")
+
+# Cumulative number of substitutions in one population
+plot(c(0, fix_times), c(0, seq_along(fix_times)), type = "s",
+     xlim = c(0, nb_gen_sub), xlab = "Generation", ylab = "Cumulative substitutions",
+     main = paste0("N = ", N, " · L = ", L, " · μ = ", mu, " · s = ", S_sub))
+abline(a = 0, b = r_theory(N, L, mu, S_sub), lty = 2)
+legend("topleft", bty = "n", legend = c("simulation", "slope r = L·2Nμs"), lty = c(1, 2))
+```
+
+Substitutions arrive one by one, at random times, but the cumulative curve follows the line of slope r = L·2Nμs = 0.006. The simulated rate (0.005) is close to the theory
+
+## 2.2 Effect of N (two values)
+
+We vary the population size to see its effect on the substitution rate.
+
+```{r effect-N, cache = TRUE, cache.extra = list(N, L, nb_gen_sub, S_sub)}
+N_values <- c(100, 300)
+mu_N     <- 0.00001
+nb_rep   <- 50
+
+runs_N <- lapply(N_values, function(n) {
+  lapply(1:nb_rep, function(r) simulate_selection(n, L, mu_N, nb_gen_sub, S_sub)$freq)
+})
+```
+
+```{r effect-N-plot}
+
+# Rate pooled over the populations
+nb_subs_N <- sapply(runs_N, count_subs)
+table_N <- data.frame(
+  N        = N_values,
+  nb_subs  = nb_subs_N,
+  r_sim    = nb_subs_N / (nb_rep * nb_gen_sub),
+  r_theory = r_theory(N_values, L, mu_N, S_sub))
+knitr::kable(table_N, digits = 5, caption = "Substitution rate for two population sizes")
+```
+
+with 3 times more individuals, r of substitution doubled (0.003 → 0.006). In theory, the r should be proportional the N size so 3 time more, because larger population produces more beneficial mutations while each still fixes with P_fix ≈ 2s.
+
+In the simulation, rate increases with N, which means a larger population the substitution is faster. However this is different from neutral mutations, where rate μ does not depend on N. With more individuals, more beneficial mutations are present at the same time and become rivales. So time for fixation become larger, leading to a smaller substitution rate
+
+
+## 2.3 Effect of μ
+
+```{r effect-mu, cache = TRUE, cache.extra = list(N, L, nb_gen_sub, S_sub)}
+mu_grid <- c(0.000001, 0.00001, 0.0001, 0.001)
+nb_rep  <- 50
+runs_mu <- lapply(mu_grid, function(m) {
+  lapply(1:nb_rep, function(r) simulate_selection(N, L, m, nb_gen_sub, S_sub)$freq)
+})
+```
+
+```{r effect-mu-results}
+nb_subs <- sapply(runs_mu, count_subs)
+
+table_mu <- data.frame(
+  mu       = mu_grid,
+  nb_subs  = nb_subs,
+  r_sim    = nb_subs / (nb_rep * nb_gen_sub),     # substitutions per generation
+  r_theory = r_theory(N, L, mu_grid, S_sub))      # theory: L·2Nμs
+table_mu$ratio <- table_mu$r_sim / table_mu$r_theory
+knitr::kable(table_mu, digits = 7,
+             caption = paste0("Substitution rate vs μ (N = ", N, ", L = ", L, ", s = ", S_sub, ")"))
+
+
+```
+
+The substitution rate increases with μ, but more slowly than the theoretical value L·2Nμs. The ratio simulation / theory decreases when μ increases.
+
+- **Small μ:** the simulation is close to the theory
+- **Large μ:** many beneficial mutations are present at the same time and compete: most are lost even though they are beneficial (clonal interference). In addition, most of the sites are quickly fixed
+
+The formula 2Nμs is valid only when beneficial mutations fix one at a time.
+
+## 2.4 Many mutations: competition between mutations
+
+```{r competition}
+for (k in c(2, 4)) {                                  # mu = 1e-5 and mu = 1e-3
+  freq <- runs_mu[[k]][[1]]
+  matplot(0:nb_gen_sub, freq, type = "l", lty = 1, col = 1:L, ylim = c(0, 1),
+          xlab = "Generation", ylab = "Frequency of allele 1",
+          main = paste0("μ = ", mu_grid[k], " · s = ", S_sub))
+}
+```
+
+The formula 2Nμs assumes that each beneficial mutation fixes alone, before the next one appears.
+
+
+# Conclusion
+
+- **Single mutations:** in the biallelic model, if Ns ≫ 1, a beneficial mutation fixes with P_fix ≈ 2s, in about (2/s) ln N generations. If Ns ≪ 1, it behaves as neutral (P_fix ≈ 1/N, time ≈ 2N).
+- **Substitutions:** when beneficial mutations fix one at a time, they accumulate at rate r = L·2Nμs. The rate grows with N, μ and s, unlike neutral mutations (rate μ, independent of N).
+- **Many mutations:** too many beneficial mutations at the same time compete (clonal interference): fewer of them fix, so the substitution rate falls below L·2Nμs.

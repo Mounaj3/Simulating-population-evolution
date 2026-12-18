@@ -1,0 +1,364 @@
+---
+title: "Part 1 - Wright-Fisher Model: Genetic Drift Simulator"
+output: html_document
+date: "2026-12-07"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Introduction
+
+## Model overview
+
+The population consists of \(N\) haploid individuals that reproduce asexually in discrete generations.
+
+Each individual carries a sequence of \(L\) sites, each in state 0 or 1.
+
+No mutations are considered in this simulator.
+
+**Meaning of the term "allele":** an allele corresponds to the state of a site (0 or 1).
+
+Allele frequency and diversity \(H\) are calculated site by site. Population diversity corresponds to the average across the \(L\) sites.
+
+## 1. Loading packages
+
+```{r, message = FALSE, warning = FALSE}
+library(dplyr)
+library(ggplot2)
+```
+
+## 2. General parameters
+
+```{r}
+possible_states <- c(0, 1)   # 2 possible states per site
+status          <- 1         # allele being tracked
+position        <- 2         # site being tracked
+```
+
+# 3. Function definitions
+
+## 3.1. Initial generation
+
+First generation: \(N\) individuals (rows) × \(L\) sites (columns), with states drawn at random.
+
+```{r}
+generate_initial_generation = function(N, L, possible_states) {
+  return(matrix(
+    sample(possible_states, size = N * L, replace = TRUE),
+    ncol = L,  # number of sites
+    nrow = N   # number of individuals = population size
+  ))
+}
+```
+
+## 3.2. Next generation: Wright-Fisher model
+
+Each individual in the new generation randomly chooses a parent from the previous generation (probability \(1/N\)).
+
+```{r}
+next_pop = function(pop, N) {
+  # Replace = TRUE allows the same parent to be selected multiple times
+  parents = sample(1:N, size = N, replace = TRUE)  # parents selected from generation t-1
+  return(list(
+    new_pop = pop[parents, , drop = FALSE],        # drop = FALSE: stays a matrix even if L = 1
+    parents = parents
+  ))
+}
+```
+
+## 3.3. Calculating diversity
+
+Mean population diversity: average across sites of \(2p(1-p)\).
+
+```{r}
+compute_div = function(population, N, L) {
+  total = 0  # sum of diversity values across sites
+  for (i in 1:L) {
+    n_i = sum(population[, i] == 1)
+    p_i = n_i / N                    # frequency of allele 1 at site i
+    H_i = 2 * p_i * (1 - p_i)        # = 1 - p_i^2 - (1 - p_i)^2
+    total = total + H_i
+  }
+  return(total / L)
+}
+```
+
+## 3.4. Tracking allele frequency
+
+Frequency of allele `status` at site `position`.
+
+```{r}
+track_site_trajectory = function(status = 0, position = 1, population, N) {
+  if (position > ncol(population)) { stop("Allele doesn't exist") }
+  return(sum(population[, position] == status) / N)
+}
+```
+
+## 3.5. Simulating a single population
+
+Simulates a population for `Tmax` generations.
+
+```{r}
+simulation_one_pop = function(population, N, L, status, position, Tmax = 5) {
+
+  diversity        <- rep(NA, Tmax + 1)
+  allele_site_traj <- rep(NA, Tmax + 1)
+
+  # Generation 0
+  diversity[1]        <- compute_div(population, N, L)
+  allele_site_traj[1] <- track_site_trajectory(status, position, population, N)
+
+  # Generations 1 to Tmax
+  for (t in 1:Tmax) {
+    population              <- next_pop(population, N)$new_pop
+    diversity[t + 1]        <- compute_div(population, N, L)
+    allele_site_traj[t + 1] <- track_site_trajectory(status, position, population, N)
+  }
+
+  return(list(
+    final_population = population,
+    diversity        = diversity,
+    allele_site_traj = allele_site_traj
+  ))
+}
+```
+
+## 3.6. Simulating multiple populations
+
+Simulates `nb_pop` populations, all starting from the SAME initial population (same frequency \(x_0\) at the tracked site: necessary to test \(P_{fix} = x_0\)).
+
+```{r}
+simulate_n_population = function(population, nb_pop = 40, N, L, status, position, Tmax) {
+  H_scores = vector("list", nb_pop)
+  freqs    = vector("list", nb_pop)
+  fix_p    = rep(NA, nb_pop)   # final frequency: 1 = fixed, 0 = lost
+
+  for (i in 1:nb_pop) {
+    sim           = simulation_one_pop(population, N, L, status, position, Tmax)
+    freqs[[i]]    = sim$allele_site_traj
+    H_scores[[i]] = sim$diversity
+    fix_p[i]      = tail(sim$allele_site_traj, 1)
+  }
+
+  return(list(freqs = freqs, fix_p = fix_p, H_scores = H_scores))
+}
+```
+
+# 4. Simulation of a single population
+
+## 4.1. Parameters and simulation
+
+```{r}
+N    <- 30
+L    <- 30
+Tmax <- 5        # in multiples of N
+
+population <- generate_initial_generation(N, L, possible_states)
+res        <- simulation_one_pop(population, N, L, status = status, position = position,
+                                 Tmax = Tmax * N)
+
+nb_generations <- 0:(Tmax * N)
+```
+
+## 4.2. Changes in diversity
+
+```{r}
+plot(nb_generations, res$diversity, type = "l", ylim = c(0, 0.5),
+     xlab = "Generation t", ylab = "Diversity H",
+     main = "Drift: diversity in a population")
+```
+
+Diversity decreases over time and finally reaches 0: drift removes genetic variation, because each site ends up fixed for one allele.
+
+## 4.3. Allele frequency trajectory
+
+```{r}
+plot(nb_generations, res$allele_site_traj, type = "l", ylim = c(0, 1),
+     xlab = "Generation t", ylab = "Frequency of allele 1 (site 2)",
+     main = "Drift: trajectory of an allele")
+```
+
+The frequency follows a random walk with no direction, until it reaches 0 (loss) or 1 (fixation).
+
+# 5. Simulation of multiple populations: fixation probability
+
+## 5.1. Theoretical background
+
+Under genetic drift alone, the theoretical fixation probability is:
+
+\[
+P_{fix} = x_0
+\]
+
+A trajectory has only two possible outcomes: fixation or loss.
+
+The fixation probability is estimated as:
+
+\[
+P_{fix} \approx
+\frac{\text{Number of populations in which the allele is fixed}}
+{\text{Number of simulated populations}}
+\]
+
+## 5.2. Parameters and simulations
+
+```{r}
+N      <- 30
+L      <- 30
+Tmax   <- 10
+nb_pop <- 50
+
+population <- generate_initial_generation(N, L, possible_states)
+x0         <- track_site_trajectory(status, position, population, N)
+
+multi_population_res <- simulate_n_population(population, nb_pop, N, L, status, position,
+                                              Tmax = Tmax * N)
+fixation_probability <- mean(multi_population_res$fix_p == 1)
+
+cat("Allele", status, "at site", position, "\n",
+    "Fixation probability:", fixation_probability,
+    "(", sum(multi_population_res$fix_p == 1), "/", nb_pop, ")\n",
+    "Initial frequency x0  :", x0, "\n")
+```
+
+The estimated fixation probability (`r fixation_probability`) is close to the initial frequency x0 = `r round(x0, 2)`, as predicted by \(P_{fix} = x_0\).
+
+# 6. Simulation for different population sizes
+
+```{r}
+L        <- 50
+Tmax     <- 10                     # in multiples of N
+N_values <- c(10, 20, 50, 100)
+nb_pop   <- 100
+
+results <- list()
+for (N in N_values) {
+  pop0 <- generate_initial_generation(N, L, possible_states)
+  results[[as.character(N)]] <- simulate_n_population(pop0, nb_pop = nb_pop, N, L,
+                                                      status, position, Tmax = Tmax * N)
+}
+```
+
+# 7. Formatting the results
+
+## 7.1. Building the trajectory data frame
+
+One row for each combination of \(N\), population, and generation.
+
+```{r}
+df <- bind_rows(lapply(names(results), function(n) {
+  r <- results[[n]]
+  bind_rows(lapply(seq_along(r$freqs), function(p) {
+    data.frame(
+      N         = as.numeric(n),
+      pop       = p,
+      gen       = seq_along(r$freqs[[p]]) - 1,
+      freq      = r$freqs[[p]],
+      diversity = r$H_scores[[p]]
+    )
+  }))
+}))
+df$N_f <- factor(df$N, levels = sort(unique(df$N)))
+```
+
+## 7.2. Building the fixation data frame
+
+One row per population: final frequency.
+
+```{r}
+fix <- bind_rows(lapply(names(results), function(n) {
+  data.frame(N     = as.numeric(n),
+             pop   = seq_along(results[[n]]$fix_p),
+             fixed = results[[n]]$fix_p)
+}))
+```
+
+## 7.3. Initial allele frequency for each population size
+
+```{r}
+x0_table <- df %>% filter(gen == 0) %>% group_by(N) %>% summarise(x0 = first(freq))
+x0_table
+```
+
+# 8. Figures: changes in diversity
+
+## 8.1. Theoretical background
+
+The theoretical diversity over time is given by:
+
+\[
+H_t = H_0 \left(1 - \frac{1}{N}\right)^t
+\approx H_0 e^{-t/N}
+\]
+
+## 8.2. Calculating mean and theoretical diversity
+
+```{r}
+div_moy <- df %>%
+  group_by(N, N_f, gen) %>%
+  summarise(H = mean(diversity), .groups = "drop") %>%
+  group_by(N) %>%
+  mutate(theo = first(H) * (1 - 1/N)^gen) %>%
+  ungroup()
+```
+
+## 8.3. Mean diversity over time
+
+```{r}
+ggplot(div_moy, aes(gen, H, colour = N_f)) +
+  geom_line(linewidth = 1) +
+  geom_line(aes(y = theo, group = N_f), linetype = "dashed", colour = "grey30") +
+  labs(x = "Generation", y = "Mean diversity H", colour = "N",
+       title = "Diversity disappears faster when N is small")
+```
+
+Diversity decreases faster in small populations: drift is stronger when N is small.
+
+## 8.4. Time divided by N: comparison with theory
+
+```{r}
+ggplot(div_moy, aes(gen / N, H, colour = N_f)) +
+  geom_line(linewidth = 1) +
+  geom_line(aes(y = theo, group = N_f), linetype = "dashed", colour = "grey30") +
+  labs(x = "Time / N", y = "Mean diversity H", colour = "N",
+       title = "When time is divided by N, the curves overlap",
+       subtitle = "Dashed line: theoretical prediction H0·(1 − 1/N)^t")
+```
+
+When time is divided by N, all the curves overlap and follow the theory H0·e^(−t/N): the time scale of drift is N generations.
+
+# 9. Absorption time: fixation or loss
+
+## 9.1. Calculating absorption time
+
+```{r}
+t_abs <- df %>%
+  group_by(N, N_f, pop) %>%
+  summarise(T_abs = suppressWarnings(min(gen[freq == 0 | freq == 1])),
+            .groups = "drop")
+```
+
+## 9.2. Absorption time relative to N
+
+
+```{r}
+t_abs_ok <- t_abs %>% filter(is.finite(T_abs))
+t_abs_ok %>% group_by(N) %>%
+  summarise(mean_T = mean(T_abs), T_over_N = mean(T_abs) / first(N))
+```
+
+The absorption time grows with N, and T/N is roughly constant: drift needs a time proportional to N to fix or lose an allele.
+
+# 10. Fixation probability for each population size
+
+
+```{r}
+fix %>% group_by(N) %>%
+  summarise(P_fix = mean(fixed == 1)) %>%   # proportion of populations where allele 1 (site 2) is fixed
+  left_join(x0_table, by = "N") %>%
+  mutate(difference = P_fix - x0)
+```
+
+x0 is the initial frequency of allele 1 at the tracked site 2. For every N, the fixation probability is close to x0: P_fix depends on the initial frequency, not on N. 

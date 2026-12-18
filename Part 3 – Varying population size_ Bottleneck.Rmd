@@ -1,0 +1,316 @@
+---
+title: "Part 3 – Varying population size: Bottleneck"
+output: html_document
+date: "2026-12-11"
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Overview
+
+We simulate a haploid Wright-Fisher population with mutation whose size changes over time:
+
+1. **Before the bottleneck:** size N₁ = 100 for 10 × N₁ generations.
+2. **Bottleneck:** size N₂ = 10 for 5 × N₂ generations.
+3. **After the bottleneck:** back to size N₁ for N₁ generations.
+
+Each individual carries L sites in state 0 or 1, and each site of a newborn flips its state with probability μ. Diversity is the mean over sites of 2p(1 − p), where p is the frequency of state 1.
+
+**Expectations.**
+
+- At equilibrium, diversity is H_eq = 2μN / (1 + 4μN): it depends on the population size.
+- During the bottleneck, drift is 10 times stronger and diversity drops towards the much lower equilibrium for N₂. After the bottleneck, mutation slowly rebuilds diversity towards the equilibrium for N₁, on a time scale of about N₁ generations.
+
+
+# Parameters
+
+```{r parameters}
+N1     <- 100      # size before and after
+N2     <- 10       # size during the bottleneck
+mu     <- 0.0001
+L      <- 100
+nb_pop <- 100
+
+T_before     <- 10 * N1   # 1000 generations: equilibrium before the bottleneck
+T_bottleneck <- 5 * N2    # 50 generations
+T_after      <- N1        # 100 generations
+
+# Population size at each generation
+N_series <- c(rep(N1, T_before), rep(N2, T_bottleneck), rep(N1, T_after))
+T_total  <- length(N_series)
+```
+
+
+# Functions
+
+- `next_generation`: one Wright-Fisher generation, where the new generation can have a different size from the previous one.
+- `compute_div`: mean diversity over sites, as in the previous tasks.
+- `simulate_bottleneck`: follows one population along the size series and returns its diversity at each generation and its final population.
+
+```{r functions}
+# One generation: N_new children choose their parents among the current population,
+# then each site mutates (0 <-> 1) with probability mu
+next_generation = function(pop, N_new, L, mu) {
+  parents        = sample(nrow(pop), N_new, replace = TRUE)
+  new_pop        = pop[parents, , drop = FALSE]
+  mutation_sites = matrix(runif(N_new * L) < mu, nrow = N_new, ncol = L)
+  new_pop[mutation_sites] = 1 - new_pop[mutation_sites]
+  return(list(
+    new_population = new_pop,
+    parents        = parents,
+    mutation_sites = mutation_sites
+  ))
+}
+
+# Mean diversity of the population: mean over sites of 2p(1-p)
+compute_div = function(pop) {
+  p = colMeans(pop)              # frequency of state 1 at each site
+  return(mean(2 * p * (1 - p)))
+}
+
+# Theoretical equilibrium diversity for a population of size N
+H_eq = function(N, mu) {
+  return(2 * mu * N / (1 + 4 * mu * N))
+}
+
+# Simulate one population along N_series, starting with everyone at 0
+simulate_bottleneck = function(N_series, L, mu) {
+  pop       <- matrix(0, nrow = N_series[1], ncol = L)
+  diversity <- rep(NA, length(N_series))
+
+  for (t in seq_along(N_series)) {
+    pop <- next_generation(pop, N_series[t], L, mu)$new_population
+    diversity[t] <- compute_div(pop)
+  }
+
+  return(list(diversity = diversity, final_population = pop))
+}
+```
+
+
+# Simulations
+
+We simulate `nb_pop` independent populations and average their diversity at each generation.
+
+```{r simulations, cache = TRUE}
+H_matrix   <- matrix(NA, nrow = T_total, ncol = nb_pop)   # generations x populations
+final_pops <- list()
+for (k in 1:nb_pop) {
+  res <- simulate_bottleneck(N_series, L, mu)
+  H_matrix[, k]   <- res$diversity
+  final_pops[[k]] <- res$final_population                  # final population of each simulation
+}
+
+H_mean <- rowMeans(H_matrix)
+```
+
+
+# Results
+
+## Diversity through the bottleneck
+
+Grey dashed lines mark the start and end of the bottleneck. The blue and red dashed lines are the theoretical equilibria for N₁ and N₂.
+
+```{r plot-diversity}
+plot(1:T_total, H_mean, type = "l",
+     xlab = "Generation", ylab = "Mean diversity H",
+     main = paste0("Bottleneck: N = ", N1, " → ", N2, " → ", N1))
+abline(v = c(T_before, T_before + T_bottleneck), col = "grey", lty = 2)
+abline(h = H_eq(N1, mu), col = "blue", lty = 2)
+abline(h = H_eq(N2, mu), col = "red",  lty = 2)
+legend("topright", bty = "n",
+       legend = c("mean diversity", "bottleneck start / end",
+                  "H_eq for N1", "H_eq for N2"),
+       col = c("black", "grey", "blue", "red"), lty = c(1, 2, 2, 2))
+```
+
+Before the bottleneck, diversity is stable around H_eq(N₁). During the bottleneck it drops quickly: drift is much stronger. After the bottleneck it rises again, but slowly: after N₁ generations it is still below H_eq(N₁).
+
+## Diversity in each phase
+
+Mean diversity over the second half of each phase, compared with the theoretical equilibrium of that phase's size.
+
+```{r table-phases}
+end_before     <- T_before
+end_bottleneck <- T_before + T_bottleneck
+
+phases <- data.frame(
+  phase        = c("before", "bottleneck", "after"),
+  N            = c(N1, N2, N1),
+  H_eq_theory  = c(H_eq(N1, mu), H_eq(N2, mu), H_eq(N1, mu)),
+  H_simulated  = c(mean(H_mean[(end_before / 2):end_before]),
+                   mean(H_mean[(end_before + T_bottleneck / 2):end_bottleneck]),
+                   mean(H_mean[(end_bottleneck + T_after / 2):T_total]))
+)
+
+knitr::kable(phases, digits = 4, caption = "Mean diversity in the second half of each phase")
+```
+
+Before and during the bottleneck, the simulated diversity is close to the equilibrium. After the bottleneck it is not:  the  phase is too short to come back to H_eq(N₁).
+
+## Fixation in each phase
+
+```{r fixation-function}
+# Count substitutions along a series of population sizes
+# same logic as count_substitutions(task2), with N changing over time)
+count_substitutions_bottleneck = function(N_series, L, mu) {
+
+  nb_gen      <- length(N_series)
+  pop         <- matrix(0, nrow = N_series[1], ncol = L)  # start: everyone carries 0
+  fixed_state <- rep(0, L)                      # last fixed state of each site
+  polymorphic <- rep(FALSE, L)                  # is the site polymorphic?
+  start_gen   <- rep(NA, L)                     # generation where the phase started
+
+  n_sub     <- 0           # number of substitutions
+  n_phases  <- 0           # number of mutations that appeared on a fixed site
+  fix_times <- c()         # duration of the phases that ended in a fixation
+  sub_gens  <- c()         # generation of each substitution
+  sub_start <- c()         # generation where each fixed mutation appeared
+  mut_gens  <- c()         # generation where each mutation appeared
+
+  for (t in 1:nb_gen) {
+    # Next generation (size N_series[t]), then frequency of state 1 at each site
+    pop <- next_generation(pop, N_series[t], L, mu)$new_population
+    p   <- colMeans(pop)
+
+    for (i in 1:L) {
+      if (p[i] > 0 && p[i] < 1) {
+        # Polymorphic site: has a mutation just appeared?
+        if (!polymorphic[i]) {
+          polymorphic[i] <- TRUE
+          start_gen[i]   <- t
+          n_phases       <- n_phases + 1      # a mutation appears 
+          mut_gens       <- c(mut_gens, t)
+        }
+      } else if (polymorphic[i]) {
+        # The site is fixed again: end of the polymorphic phase
+        polymorphic[i] <- FALSE
+        if (p[i] != fixed_state[i]) {         # fixed in the other state= susbtitution
+          n_sub          <- n_sub + 1
+          fix_times      <- c(fix_times, t - start_gen[i])
+          sub_gens       <- c(sub_gens, t)
+          sub_start      <- c(sub_start, start_gen[i])
+          fixed_state[i] <- p[i]
+        }                                     # else:  the mutation was lost
+      }
+    }
+  }
+
+  return(list(n_sub = n_sub, n_phases = n_phases, fix_times = fix_times,
+              sub_gens = sub_gens, sub_start = sub_start, mut_gens = mut_gens))
+}
+```
+
+One simulation gives only a few dozen fixations per phase, so we run `nb_pop` simulations and pool their events.
+
+```{r fixation-simulations, cache = TRUE}
+sub_gens <- c(); fix_times <- c(); sub_start <- c(); mut_gens <- c()
+for (k in 1:nb_pop) {
+  r <- count_substitutions_bottleneck(N_series, L, mu)
+  sub_gens  <- c(sub_gens,  r$sub_gens)
+  fix_times <- c(fix_times, r$fix_times)
+  sub_start <- c(sub_start, r$sub_start)
+  mut_gens  <- c(mut_gens,  r$mut_gens)
+}
+```
+
+```{r fixation-table}
+
+
+# Table of fixation statistics for one phase
+#   phase_name: name of the phase ("before", "bottleneck", "after")
+#   N:          population size during the phase
+#   from, to:   first and last generation of the phase
+phase_table = function(phase_name, N, from, to) {
+  duration <- to - from + 1
+  sub_in_phase     <- sub_gens  %in% from:to   # substitutions that happened in the phase
+  mut_in_phase     <- mut_gens  %in% from:to   # mutations that appeared in the phase
+  fixed_from_phase <- sub_start %in% from:to   # mutations of the phase that fixed
+
+  data.frame(
+    phase                 = phase_name,
+    N                     = N,
+    nb_substitutions      = sum(sub_in_phase),
+    nb_mutation_sim       = sum(mut_in_phase) / (nb_pop * L * duration),
+    nb_mutation_theory    = mu * N,
+    fixation_rate_sim     = sum(sub_in_phase) / (nb_pop * L * duration),
+    fixation_rate_theory  = mu,
+    fixation_time_sim     = mean(fix_times[sub_in_phase]),
+    fixation_time_theory  = 2 * N,
+    P_fix_sim             = sum(fixed_from_phase) / sum(mut_in_phase),
+    P_fix_theory          = 1 / N
+  )
+}
+
+# One table per phase
+table_before     <- phase_table("before",     N1, 1, T_before)
+table_bottleneck <- phase_table("bottleneck", N2, T_before + 1, T_before + T_bottleneck)
+table_after      <- phase_table("after",      N1, T_before + T_bottleneck + 1, T_total)
+
+knitr::kable(table_before,     digits = 4, caption = "Before the bottleneck")
+knitr::kable(table_bottleneck, digits = 4, caption = "During the bottleneck")
+knitr::kable(table_after,      digits = 4, caption = "After the bottleneck")
+```
+
+Before the bottleneck, he simulation follows the theory. About μN new mutations per site and per generation, fixation rate ≈ μ, fixation time ≈ 2N, and P_fix ≈ 1/N.
+
+During the bottleneck, fewer mutations appear (μN₂ instead of μN₁), but each one fixes more often (P_fix ≈ 1/N₂) and faster (about 2N₂ generations). Mutations that were already present also fix quickly. 
+
+After the bottleneck,We have almost no substitutions (24). The bottleneck removed most of the variation, and new mutations need about 2N = 200 generations to fix, while this phase lasts only 100 generations.
+
+
+# Detecting the bottleneck from a final sample
+
+Suppose all we have is the final population (N₁ sequences). We compute the two estimators of θ and Tajima's D: θ_W = S_n / a_n (Watterson), θ_T = π (Tajima), D = θ_T − θ_W;
+
+
+```{r theta_computing_functions}
+# Watterson estimator: theta_W = S_n / a_n
+theta_watterson = function(sample_seq) {
+  n   <- nrow(sample_seq)
+  S_n <- sum(apply(sample_seq, 2, function(site) length(unique(site)) == 2))  # polymorphic sites
+  a_n <- sum(1 / (1:(n - 1)))
+  return(S_n / a_n)
+}
+
+# Tajima estimator: theta_T = mean number of differences between two sequences
+theta_tajima = function(sample_seq) {
+  n <- nrow(sample_seq)
+  sum_different <- 0
+  for (i in 1:(n - 1)) {
+    for (j in (i + 1):n) {
+      sum_different <- sum_different + sum(sample_seq[i, ] != sample_seq[j, ])
+    }
+  }
+  return(sum_different / (n * (n - 1) / 2))
+}
+```
+
+```{r sample-simulations, cache = TRUE}
+theta_W <- rep(NA, nb_pop)
+theta_T <- rep(NA, nb_pop)
+
+for (k in 1:nb_pop) {
+  theta_W[k] <- theta_watterson(final_pops[[k]])
+  theta_T[k] <- theta_tajima(final_pops[[k]])
+}
+
+results_final <- data.frame(pop = 1:nb_pop, theta_W = theta_W, theta_T = theta_T,
+                            D = theta_T - theta_W)
+
+results_theta_estimation <- data.frame(
+  theta_expected_N1 = 2 * mu * N1 * L,
+  theta_W = mean(results_final$theta_W),
+  theta_T = mean(results_final$theta_T),
+  D       = mean(results_final$D))
+
+knitr::kable(results_theta_estimation, digits = 3,
+  caption = "θ and Tajima's D on the final populations (mean over simulations)")
+```
+
+Tajima's D: D is negative on average (−0.44). In general, D < 0 is the sign of a recent expansion or of selection. Here there is no selection in the model, so it comes from the expansion.
+After the bottleneck, the population grew from N₂ = 10 back to N₁ = 100. The new mutations that appeared since then are still rare, so θ_W (which counts all polymorphic sites) is larger than θ_T.
+
+
